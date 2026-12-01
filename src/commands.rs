@@ -255,9 +255,8 @@ fn local_and_remote<'a>(file: &'a Path, home: &Path) -> Result<(&'a str, String)
 
 pub fn push_targets(conf: &Config) -> Vec<&str> {
     match (conf.role(), conf.hub()) {
-        (Role::Hub, _) => conf.peers().iter().map(String::as_str).collect(),
+        (Role::Hub, _) | (Role::Peer, None) => conf.peers().iter().map(String::as_str).collect(),
         (Role::Peer, Some(hub)) => vec![hub],
-        (Role::Peer, None) => conf.peers().iter().map(String::as_str).collect(),
     }
 }
 
