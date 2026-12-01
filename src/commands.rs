@@ -305,20 +305,17 @@ fn sync_paths(
             let remote_spec = sync::remote_spec(target, &remote);
             let (src, dest) = direction.endpoints(local, &remote_spec);
 
-            match sync::rsync(src, dest, opts) {
-                Ok(()) => {}
-                Err(e) => {
-                    let fatal = e.is_fatal();
-                    report_failure(target, file, e);
-                    failures += 1;
+            if let Err(e) = sync::rsync(src, dest, opts) {
+                let fatal = e.is_fatal();
+                report_failure(target, file, e);
+                failures += 1;
 
-                    if fatal {
-                        eprintln!(
-                            "[{target}] stopping transfers {}",
-                            direction.stopped_message()
-                        );
-                        break;
-                    }
+                if fatal {
+                    eprintln!(
+                        "[{target}] stopping transfers {}",
+                        direction.stopped_message()
+                    );
+                    break;
                 }
             }
         }
