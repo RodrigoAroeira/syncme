@@ -292,6 +292,16 @@ fn sync_paths(
     let mut failures = 0;
 
     for &target in targets {
+        let guard = match sync::SshControlGuard::open(target) {
+            Ok(guard) => guard,
+            Err(e) => {
+                eprintln!("[{target}] could not open SSH control connection: {e:#}");
+                failures += 1;
+                continue;
+            }
+        };
+        let ssh_cmd = guard.ssh_command();
+
         for file in conf.paths() {
             let (local, remote) = match local_and_remote(file, home) {
                 Ok(paths) => paths,
@@ -305,7 +315,7 @@ fn sync_paths(
             let remote_spec = sync::remote_spec(target, &remote);
             let (src, dest) = direction.endpoints(local, &remote_spec);
 
-            if let Err(e) = sync::rsync(src, dest, opts) {
+            if let Err(e) = sync::rsync_with_ssh(src, dest, opts, &ssh_cmd) {
                 let fatal = e.is_fatal();
                 report_failure(target, file, e);
                 failures += 1;
