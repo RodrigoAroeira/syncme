@@ -2,11 +2,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 use clap::Args;
+use tempfile::TempDir;
 
 use crate::util;
-
-const SSH_COMMAND: &str = "ssh -o BatchMode=yes -o ConnectTimeout=10 \
-    -o ConnectionAttempts=1 -o ServerAliveInterval=15 -o ServerAliveCountMax=3";
 
 /// Options controlling how rsync transfers are performed.
 #[derive(Args, Default, Clone, Copy)]
@@ -46,7 +44,89 @@ impl SyncError {
 
 pub type Result<T> = std::result::Result<T, SyncError>;
 
-fn rsync_args(src: &str, dest: &str, opts: &Options) -> Vec<String> {
+pub struct SshControlGuard {
+    _dir: TempDir,
+    socket: PathBuf,
+    target: String,
+    active: bool,
+}
+
+impl SshControlGuard {
+    pub fn open(target: &str) -> Result<Self> {
+        let dir = tempfile::tempdir().map_err(SyncError::Spawn)?;
+        let socket = dir.path().join("ctl.sock");
+        let sock_str = socket.to_string_lossy().into_owned();
+
+        let status = Command::new("ssh")
+            .args([
+                "-MNf",
+                "-o",
+                "ControlMaster=yes",
+                "-o",
+                "ControlPersist=no",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ConnectionAttempts=1",
+                "-S",
+                &sock_str,
+                "--",
+                target,
+            ])
+            .status()?;
+
+        if !status.success() {
+            return Err(SyncError::Failed {
+                src: format!("ssh-mux:{target}"),
+                dest: sock_str,
+                status,
+            });
+        }
+
+        Ok(Self {
+            _dir: dir,
+            socket,
+            target: target.to_string(),
+            active: true,
+        })
+    }
+
+    pub fn ssh_command(&self) -> String {
+        format!(
+            "ssh -S {} -o BatchMode=yes -o ConnectTimeout=10 \
+             -o ConnectionAttempts=1 -o ServerAliveInterval=15 -o ServerAliveCountMax=3",
+            self.socket.display()
+        )
+    }
+
+    pub fn close(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let _ = Command::new("ssh")
+            .args([
+                "-S",
+                &self.socket.to_string_lossy(),
+                "-O",
+                "exit",
+                "--",
+                &self.target,
+            ])
+            .status();
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+impl Drop for SshControlGuard {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn rsync_args_with_ssh(src: &str, dest: &str, opts: &Options, ssh_cmd: &str) -> Vec<String> {
     let mut args = [
         "-avz",
         "--delete",
@@ -56,7 +136,7 @@ fn rsync_args(src: &str, dest: &str, opts: &Options) -> Vec<String> {
         "-s",
         "--timeout=60",
         "-e",
-        SSH_COMMAND,
+        ssh_cmd,
     ]
     .map(String::from)
     .to_vec();
@@ -77,9 +157,9 @@ fn rsync_args(src: &str, dest: &str, opts: &Options) -> Vec<String> {
     args
 }
 
-pub fn rsync(src: &str, dest: &str, opts: &Options) -> Result<()> {
+pub fn rsync_with_ssh(src: &str, dest: &str, opts: &Options, ssh_cmd: &str) -> Result<()> {
     let status = Command::new("rsync")
-        .args(rsync_args(src, dest, opts))
+        .args(rsync_args_with_ssh(src, dest, opts, ssh_cmd))
         .status()?;
 
     if !status.success() {
@@ -165,10 +245,11 @@ mod tests {
         let missing = dir.path().join("missing");
         let dest = dir.path().join("dest");
 
-        let err = rsync(
+        let err = rsync_with_ssh(
             missing.to_str().unwrap(),
             dest.to_str().unwrap(),
             &Options::default(),
+            "ssh",
         )
         .unwrap_err();
 
@@ -190,8 +271,8 @@ mod tests {
 
         let src = format!("{}/", dir1_path.display());
         let dest = dir2_path.to_str().unwrap();
-        rsync(&src, dest, &Options::default()).unwrap();
-        rsync(&src, dest, &Options::default()).unwrap();
+        rsync_with_ssh(&src, dest, &Options::default(), "ssh").unwrap();
+        rsync_with_ssh(&src, dest, &Options::default(), "ssh").unwrap();
 
         assert!(dir2_path.join("foo").exists());
         assert!(!dir2_path.join("stale").exists());
@@ -213,7 +294,12 @@ mod tests {
     #[test]
     fn rsync_args_terminate_options_before_paths() {
         assert_eq!(
-            rsync_args("/home/user/.bashrc", "host:.bashrc", &Options::default()),
+            rsync_args_with_ssh(
+                "/home/user/.bashrc",
+                "host:.bashrc",
+                &Options::default(),
+                "ssh",
+            ),
             [
                 "-avz",
                 "--delete",
@@ -223,7 +309,7 @@ mod tests {
                 "-s",
                 "--timeout=60",
                 "-e",
-                SSH_COMMAND,
+                "ssh",
                 "--",
                 "/home/user/.bashrc",
                 "host:.bashrc",
@@ -240,7 +326,7 @@ mod tests {
         };
 
         assert_eq!(
-            rsync_args("/home/user/.bashrc", "host:.bashrc", &opts),
+            rsync_args_with_ssh("/home/user/.bashrc", "host:.bashrc", &opts, "ssh",),
             [
                 "-avz",
                 "--delete",
@@ -250,7 +336,7 @@ mod tests {
                 "-s",
                 "--timeout=60",
                 "-e",
-                SSH_COMMAND,
+                "ssh",
                 "-n",
                 "--max-delete=3",
                 "--progress",
@@ -276,7 +362,7 @@ mod tests {
             ..Options::default()
         };
 
-        rsync(&src, dest, &opts).unwrap();
+        rsync_with_ssh(&src, dest, &opts, "ssh").unwrap();
 
         assert!(dest_dir.path().join("stale").exists());
         assert!(!dest_dir.path().join("new").exists());
